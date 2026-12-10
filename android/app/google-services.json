@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "378385259569",
+    "project_id": "ecofix-development",
+    "storage_bucket": "ecofix-development.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:378385259569:android:a1fe21fb4747f3e8668910",
+        "android_client_info": {
+          "package_name": "com.example.ecofix_integrated_app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCQU0Ky1QUu9RBHDw5O98kiKBdrLOn4Jnw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
