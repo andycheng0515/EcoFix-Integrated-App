@@ -1,10 +1,13 @@
 import 'dart:async';
 
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 
 import '../config/api_config.dart';
 import '../services/api_service.dart';
+import '../services/push_device_service.dart';
+import '../services/push_notification_service.dart';
 import '../services/report_photo_cache.dart';
 import 'profile_cache_repository.dart';
 
@@ -116,6 +119,9 @@ class AuthViewModel extends ChangeNotifier {
         if (activeUser != null &&
             _firebase.currentUser?.uid !=
                 activeUser.uid) {
+          if (_pushSession != null) {
+            unawaited(_endPush(activeUser.uid));
+          }
           _resetProfileOperation();
 
           user = null;
@@ -150,6 +156,102 @@ class AuthViewModel extends ChangeNotifier {
 
   late final StreamSubscription<String>
   _sessionRejections;
+
+  // Android push registration follows the authenticated session.
+  final _push = PushNotificationService();
+  Object? _pushSession;
+  Future<void> _pushQueue = Future<void>.value();
+
+  bool get _androidPush =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  // Serialize native FCM changes, even if a sign-out times out.
+  Future<void> _queuePush(Future<void> Function() action) {
+    _pushQueue = _pushQueue.then((_) async {
+      try {
+        await action();
+      } catch (_) {
+        debugPrint('EcoFix push operation could not be confirmed.');
+      }
+    });
+    return _pushQueue;
+  }
+
+  void _startPush(String uid, {bool askPermission = true}) {
+    if (!_androidPush || _disposed) return;
+    final session = Object();
+    _pushSession = session;
+
+    bool current() =>
+        !_disposed &&
+        identical(session, _pushSession) &&
+        user?.uid == uid &&
+        _firebase.currentUser?.uid == uid;
+
+    unawaited(_queuePush(() async {
+      if (!current()) return;
+      await _push.start(
+        expectedUid: uid,
+        askPermission: askPermission,
+        onRegistered: (fid) async {
+          if (!current()) return;
+          await PushDeviceService.register(expectedUid: uid, fid: fid);
+          if (!current()) return;
+          await _queuePush(() async {
+            if (!current()) return;
+            final messaging = FirebaseMessaging.instance;
+            if (!messaging.isAutoInitEnabled) {
+              await messaging.setAutoInitEnabled(true);
+            }
+          });
+        },
+      );
+    }));
+  }
+
+  Future<void> _stopListener() async {
+    try {
+      await _push.stop();
+    } catch (_) {
+      debugPrint('EcoFix push listener cleanup failed.');
+    }
+  }
+
+  Future<void> _endPush(String uid) async {
+    if (!_androidPush) return;
+    _pushSession = null;
+    final stop = _stopListener();
+    final native = _queuePush(() async {
+      final messaging = FirebaseMessaging.instance;
+      try {
+        await messaging.setAutoInitEnabled(false);
+      } finally {
+        await messaging.unregister();
+      }
+    });
+
+    try {
+      await Future.wait<void>([
+        stop,
+        native,
+        if (_firebase.currentUser?.uid == uid)
+          PushDeviceService.unregister(expectedUid: uid),
+      ]).timeout(const Duration(seconds: 3));
+    } catch (_) {
+      debugPrint('EcoFix push unlink could not be confirmed.');
+    }
+  }
+
+  Future<void> _signOutWithPush() async {
+    final uid = _firebase.currentUser?.uid;
+    if (uid == null) return;
+    await _endPush(uid);
+    if (_firebase.currentUser == null) return;
+    if (_firebase.currentUser?.uid != uid) {
+      throw const ApiException('Your authentication session changed.');
+    }
+    await _firebase.signOut();
+  }
 
   EcoFixUser? user;
 
@@ -821,7 +923,7 @@ class AuthViewModel extends ChangeNotifier {
 
     if (_firebase.currentUser?.uid == uid) {
       try {
-        await _firebase.signOut();
+        await _signOutWithPush();
       } catch (_) {
         debugPrint(
           'Could not clear Firebase session.',
@@ -953,6 +1055,7 @@ class AuthViewModel extends ChangeNotifier {
       _requireSameUser(firebaseUser);
 
       user = profile;
+      _startPush(profile.uid);
 
       debugPrint(
         'Firebase session restored using cloud profile.',
@@ -974,6 +1077,7 @@ class AuthViewModel extends ChangeNotifier {
           if (cached != null &&
               _sameFirebaseUser(firebaseUser)) {
             user = cached;
+            _startPush(cached.uid, askPermission: false);
 
             debugPrint(
               'Firebase session restored '
@@ -1065,6 +1169,7 @@ class AuthViewModel extends ChangeNotifier {
     _safeNotify();
 
     bool accountCreated = false;
+    String? loginUid = _firebase.currentUser?.uid;
 
     try {
       // Validate registration name.
@@ -1081,7 +1186,7 @@ class AuthViewModel extends ChangeNotifier {
 
       // Clear any previous Firebase session.
       if (_firebase.currentUser != null) {
-        await _firebase.signOut();
+        await _signOutWithPush();
       }
 
       late final UserCredential credential;
@@ -1103,6 +1208,7 @@ class AuthViewModel extends ChangeNotifier {
       }
 
       final firebaseUser = credential.user;
+      loginUid = firebaseUser?.uid;
 
       if (firebaseUser == null) {
         throw const ApiException(
@@ -1131,6 +1237,7 @@ class AuthViewModel extends ChangeNotifier {
       _requireSameUser(firebaseUser);
 
       user = profile;
+      _startPush(profile.uid);
 
       return true;
     } catch (exception) {
@@ -1145,7 +1252,9 @@ class AuthViewModel extends ChangeNotifier {
           : _authError(exception);
 
       try {
-        await _firebase.signOut();
+        if (_firebase.currentUser?.uid == loginUid) {
+          await _signOutWithPush();
+        }
       } catch (_) {
         restoreBlocked = true;
 
@@ -1185,7 +1294,7 @@ class AuthViewModel extends ChangeNotifier {
     _safeNotify();
 
     try {
-      await _firebase.signOut();
+      await _signOutWithPush();
 
       user = null;
       restoreBlocked = false;
@@ -1275,6 +1384,8 @@ class AuthViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _pushSession = null;
+    unawaited(_stopListener());
 
     _resetProfileOperation();
 

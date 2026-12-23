@@ -2,6 +2,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' as platform;
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
@@ -134,6 +136,14 @@ class EcoFixApp extends StatelessWidget {
 // Authentication Root
 // ==========================================
 
+bool get _androidPush => !platform.kIsWeb &&
+    platform.defaultTargetPlatform == platform.TargetPlatform.android;
+
+bool _reportPush(RemoteMessage message) =>
+    message.data['screen'] == 'notifications' &&
+    (message.data['type'] == 'report_in_progress' ||
+     message.data['type'] == 'report_resolved');
+
 class _EcoFixRoot extends StatefulWidget {
   const _EcoFixRoot();
 
@@ -157,9 +167,37 @@ class _EcoFixRootState
 
   String? _activeUid;
 
+  StreamSubscription<RemoteMessage>? _taps;
+  String? _lastTap;
+  bool _acceptLaunch = true;
+  int _openRequest = 0;
+
+  Future<void> _readLaunch() async {
+    try {
+      final message = await FirebaseMessaging.instance.getInitialMessage();
+      if (mounted && _acceptLaunch && message != null) _tap(message);
+    } catch (_) {
+      debugPrint('EcoFix could not read the launch notification.');
+    }
+  }
+
+  void _tap(RemoteMessage message) {
+    if (!mounted || !_reportPush(message) || _auth.loading) return;
+    if (_auth.restoring ? !_acceptLaunch : _authenticatedUid() == null) return;
+    final id = message.messageId;
+    if (id != null && id == _lastTap) return;
+    _lastTap = id;
+    setState(() => _openRequest++);
+  }
+
   @override
   void initState() {
     super.initState();
+
+    if (_androidPush) {
+      _taps = FirebaseMessaging.onMessageOpenedApp.listen(_tap);
+      unawaited(_readLaunch());
+    }
 
     // Monitor authentication changes.
     _auth.addListener(
@@ -197,6 +235,11 @@ class _EcoFixRootState
 
     final previousUid = _activeUid;
     final nextUid = _authenticatedUid();
+    if ((!_auth.restoring && nextUid == null) ||
+        (previousUid != null && previousUid != nextUid)) {
+      _acceptLaunch = false;
+      _openRequest = 0;
+    }
 
     // Profile updates must not reset the
     // current user's notification store.
@@ -236,6 +279,7 @@ class _EcoFixRootState
 
   @override
   void dispose() {
+    unawaited(_taps?.cancel());
     _auth.removeListener(
       _handleAuthenticationChange,
     );
@@ -452,6 +496,7 @@ class _EcoFixRootState
         // a new isolated report session.
         return _EcoFixSession(
           key: ValueKey(user.uid),
+          openRequest: _openRequest,
 
           user: user,
 
@@ -474,6 +519,7 @@ class _EcoFixSession extends StatefulWidget {
     required this.user,
     required this.auth,
     required this.notificationStore,
+    required this.openRequest,
   });
 
   final EcoFixUser user;
@@ -481,6 +527,7 @@ class _EcoFixSession extends StatefulWidget {
   final AuthViewModel auth;
 
   final NotificationStore notificationStore;
+  final int openRequest;
 
   @override
   State<_EcoFixSession> createState() =>
@@ -530,6 +577,7 @@ class _EcoFixSessionState
   @override
   Widget build(BuildContext context) {
     return _EcoFixShell(
+      openRequest: widget.openRequest,
       user: widget.user,
 
       auth: widget.auth,
@@ -552,6 +600,7 @@ class _EcoFixShell extends StatefulWidget {
     required this.auth,
     required this.store,
     required this.notificationStore,
+    required this.openRequest,
   });
 
   final EcoFixUser user;
@@ -561,6 +610,7 @@ class _EcoFixShell extends StatefulWidget {
   final ReportStore store;
 
   final NotificationStore notificationStore;
+  final int openRequest;
 
   @override
   State<_EcoFixShell> createState() =>
@@ -572,6 +622,96 @@ class _EcoFixShellState
   int _tab = 0;
 
   bool _notificationRouteOpen = false;
+
+  StreamSubscription<RemoteMessage>? _messages;
+  AppLifecycleListener? _lifecycle;
+  Timer? _syncTimer;
+  String? _lastMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!_androidPush) return;
+    _messages = FirebaseMessaging.onMessage.listen(_foreground);
+    _lifecycle = AppLifecycleListener(onRestart: _scheduleSync);
+    _checkTap();
+  }
+
+  @override
+  void didUpdateWidget(covariant _EcoFixShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.openRequest != oldWidget.openRequest) _checkTap();
+  }
+
+  void _checkTap() {
+    final request = widget.openRequest;
+    if (request == 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.openRequest == request) _viewInbox();
+    });
+  }
+
+  void _viewInbox() {
+    if (!mounted || widget.auth.loading || !_sameUser(widget.user.uid)) return;
+    _syncTimer?.cancel();
+    if (_notificationRouteOpen) {
+      Navigator.of(context).popUntil(
+        (route) => route.settings.name == '/ecofix/notifications' || route.isFirst,
+      );
+      _scheduleSync();
+    } else {
+      unawaited(_openNotifications());
+    }
+  }
+
+  void _foreground(RemoteMessage message) {
+    if (!mounted || !_reportPush(message) || widget.auth.loading ||
+        !_sameUser(widget.user.uid)) return;
+    final id = message.messageId;
+    if (id != null && id == _lastMessage) return;
+    _lastMessage = id;
+    _scheduleSync();
+    if (_notificationRouteOpen) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        persist: false,
+        content: const Text('A report status has changed.'),
+        action: SnackBarAction(label: 'View', onPressed: _viewInbox),
+      ),
+    );
+  }
+
+  void _scheduleSync() {
+    if (!mounted) return;
+    _syncTimer?.cancel();
+    _syncTimer = Timer(const Duration(milliseconds: 350), _syncInbox);
+  }
+
+  void _syncInbox() {
+    if (!mounted) return;
+    final store = widget.notificationStore;
+    store.removeListener(_syncInbox);
+    if (widget.auth.loading || !_sameUser(widget.user.uid)) return;
+    if (store.isLoading || store.isLoadingMore || store.isMarkingAllAsRead ||
+        store.notifications.any((item) => store.isUpdating(item.id))) {
+      store.addListener(_syncInbox);
+      return;
+    }
+    if (_notificationRouteOpen) {
+      unawaited(store.refresh());
+    } else {
+      unawaited(_refreshNotificationCount());
+    }
+  }
+
+  @override
+  void dispose() {
+    _syncTimer?.cancel();
+    widget.notificationStore.removeListener(_syncInbox);
+    _lifecycle?.dispose();
+    unawaited(_messages?.cancel());
+    super.dispose();
+  }
 
   // ========================================
   // Current User Protection
@@ -658,6 +798,7 @@ class _EcoFixShellState
     try {
       await Navigator.of(context).push<void>(
         MaterialPageRoute<void>(
+          settings: const RouteSettings(name: '/ecofix/notifications'),
           builder: (_) {
             return AnimatedBuilder(
               animation: Listenable.merge([
